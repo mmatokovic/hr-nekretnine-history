@@ -7,7 +7,9 @@ import urllib.request
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
+from http.client import HTTPException
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 FEED = "https://hr-nekretnine.hr/vrsta-natjecaja/prodaja-nekretnina/feed/"
 OUT = Path("natjecaji.json")
@@ -27,32 +29,72 @@ def fail(error):
     raise SystemExit(1)
 
 
+ZAGREB = ZoneInfo("Europe/Zagreb")
+
+
+def published(value):
+    if not value:
+        return ""
+    timestamp = parsedate_to_datetime(value)
+    if timestamp.tzinfo is None:
+        timestamp = timestamp.replace(tzinfo=timezone.utc)
+    return timestamp.astimezone(ZAGREB).date().isoformat()
+
+
+def parse_feed(data, mime):
+    if mime in ("text/html", "application/xhtml+xml"):
+        raise ValueError(f"Expected RSS, received {mime}")
+    root = ET.fromstring(data)
+    if root.tag != "rss" or root.find("channel") is None:
+        raise ValueError("Missing RSS channel")
+    return [
+        {
+            "title": item.findtext("title", "").strip(),
+            "link": item.findtext("link", "").strip(),
+            "published": published(item.findtext("pubDate")),
+        }
+        for item in root.findall("channel/item")
+    ]
+
+
+def fetch_page(page):
+    url = FEED if page == 1 else f"{FEED}?paged={page}"
+    for attempt in range(3):
+        data = b""
+        try:
+            with urllib.request.urlopen(urllib.request.Request(url, headers=UA), timeout=30) as response:
+                mime = response.headers.get_content_type()
+                data = response.read()
+            items = parse_feed(data, mime)
+            if page == 1 and not items:
+                raise ValueError("feed has 0 items")
+            if any(not item["link"] for item in items):
+                raise ValueError("Missing item link")
+            return items
+        except urllib.error.HTTPError as error:
+            error.close()
+            if error.code == 404 and page > 1:
+                return []
+            message = f"{url}: HTTP {error.code}"
+        except (OSError, ET.ParseError, ValueError, LookupError, HTTPException) as error:
+            message = f"{url}: {type(error).__name__}: {error}"
+            if data:
+                preview = data[:2000].decode("utf-8", errors="replace")[:500]
+                print(f"Response ({mime}): {preview!r}")
+        if attempt == 2:
+            fail(message)
+        print(f"Attempt {attempt + 1} failed: {message}")
+        time.sleep(2 ** (attempt + 1))
+
+
 first_run = not OUT.exists()
 archive = {} if first_run else {i["link"]: i for i in json.loads(OUT.read_text(encoding="utf-8"))}
 known = set(archive)
 fetched = []
 
 for page in range(1, 51):
-    try:
-        req = urllib.request.Request(f"{FEED}?paged={page}", headers=UA)
-        root = ET.fromstring(urllib.request.urlopen(req, timeout=30).read())
-    except urllib.error.HTTPError as e:
-        if e.code == 404 and page > 1:
-            break
-        fail(f"{FEED}?paged={page}: HTTP {e.code}")
-    except Exception as e:
-        fail(f"{FEED}?paged={page}: {type(e).__name__}: {e}")
+    items = fetch_page(page)
     seen_now = known | {i["link"] for i in fetched}
-    items = [
-        {
-            "title": item.findtext("title", "").strip(),
-            "link": item.findtext("link", "").strip(),
-            "published": parsedate_to_datetime(pub).date().isoformat() if (pub := item.findtext("pubDate")) else "",
-        }
-        for item in root.iter("item")
-    ]
-    if page == 1 and not items:
-        fail(f"{FEED}: feed has 0 items")
     fetched += items
     if not any(i["link"] not in seen_now for i in items):
         break
