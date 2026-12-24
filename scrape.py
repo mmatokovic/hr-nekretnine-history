@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import tempfile
 import time
 import urllib.error
@@ -7,6 +8,8 @@ import urllib.request
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
+from html.parser import HTMLParser
+from urllib.parse import urljoin
 from http.client import HTTPException
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -41,9 +44,55 @@ def published(value):
     return timestamp.astimezone(ZAGREB).date().isoformat()
 
 
-def parse_feed(data, mime):
-    if mime in ("text/html", "application/xhtml+xml"):
-        raise ValueError(f"Expected RSS, received {mime}")
+LISTING = FEED.removesuffix("feed/")
+MONTHS = ("siječnja veljače ožujka travnja svibnja lipnja srpnja kolovoza "
+          "rujna listopada studenoga prosinca").split()
+
+
+class ListingParser(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.items = {}
+        self.link = None
+
+    def handle_starttag(self, tag, attrs):
+        if tag == "a":
+            self.link = urljoin(LISTING, dict(attrs).get("href") or "")
+            self.parts = []
+
+    def handle_data(self, data):
+        if self.link:
+            self.parts.append(data)
+
+    def handle_endtag(self, tag):
+        if tag != "a" or not self.link:
+            return
+        link, self.link = self.link, None
+        if not link.startswith("https://hr-nekretnine.hr/natjecaji/"):
+            return
+        text = " ".join(" ".join(self.parts).split())
+        title = re.search(r"Natječaj za prodaju nekretnina K-\d+/\d+", text, re.I)
+        if not title:
+            return
+        date = re.search(r"Datum objave\s*:\s*(\d+)\.\s*(\w+)\s+(\d{4})", text, re.I)
+        if not date:
+            raise ValueError(f"Missing publication date for {link}")
+        day, month, year = date.groups()
+        stamp = datetime(int(year), MONTHS.index(month.lower()) + 1, int(day))
+        self.items[link] = dict(title=title.group(), link=link, published=stamp.date().isoformat())
+
+
+def fetch_listing():
+    parser = ListingParser()
+    with urllib.request.urlopen(urllib.request.Request(LISTING, headers=UA), timeout=30) as response:
+        parser.feed(response.read().decode("utf-8"))
+    parser.close()
+    if not parser.items:
+        raise ValueError("No sale notices in official listing")
+    return list(parser.items.values())
+
+
+def parse_feed(data):
     root = ET.fromstring(data)
     if root.tag != "rss" or root.find("channel") is None:
         raise ValueError("Missing RSS channel")
@@ -65,7 +114,7 @@ def fetch_page(page):
             with urllib.request.urlopen(urllib.request.Request(url, headers=UA), timeout=30) as response:
                 mime = response.headers.get_content_type()
                 data = response.read()
-            items = parse_feed(data, mime)
+            items = parse_feed(data)
             if page == 1 and not items:
                 raise ValueError("feed has 0 items")
             if any(not item["link"] for item in items):
@@ -82,7 +131,7 @@ def fetch_page(page):
                 preview = data[:2000].decode("utf-8", errors="replace")[:500]
                 print(f"Response ({mime}): {preview!r}")
         if attempt == 2:
-            fail(message)
+            raise RuntimeError(message)
         print(f"Attempt {attempt + 1} failed: {message}")
         time.sleep(2 ** (attempt + 1))
 
@@ -93,7 +142,18 @@ known = set(archive)
 fetched = []
 
 for page in range(1, 51):
-    items = fetch_page(page)
+    try:
+        items = fetch_page(page)
+    except RuntimeError as error:
+        if page != 1:
+            fail(str(error))
+        print(f"{error}. Trying official listing: {LISTING}")
+        try:
+            fetched = fetch_listing()
+        except (OSError, ValueError, HTTPException) as listing_error:
+            fail(f"{error}; listing: {listing_error}")
+        print(f"Using {len(fetched)} notices from official listing")
+        break
     seen_now = known | {i["link"] for i in fetched}
     fetched += items
     if not any(i["link"] not in seen_now for i in items):
