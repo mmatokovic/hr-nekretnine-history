@@ -33,6 +33,16 @@
   const q = document.getElementById("q");
   let items = [];
 
+  function trustedLink(value) {
+    try {
+      const url = new URL(value);
+      if (url.protocol !== "https:" || url.username || url.password) return null;
+      return (url.origin === "https://hr-nekretnine.hr" && url.pathname.startsWith("/natjecaji/")) ? url.href : null;
+    } catch {
+      return null;
+    }
+  }
+
   function render() {
     const term = q.value.trim().toLowerCase();
     list.replaceChildren(...items
@@ -42,10 +52,11 @@
         const time = document.createElement("time");
         time.dateTime = i.published;
         time.textContent = i.published;
-        const a = document.createElement("a");
-        a.href = i.link;
-        a.textContent = i.title;
-        li.append(time, a);
+        const href = trustedLink(i.link);
+        const title = document.createElement(href ? "a" : "span");
+        if (href) title.href = href;
+        title.textContent = i.title;
+        li.append(time, title);
         return li;
       }));
   }
