@@ -83,13 +83,26 @@ class ListingParser(HTMLParser):
 
 
 def fetch_listing():
-    parser = ListingParser()
-    with urllib.request.urlopen(urllib.request.Request(LISTING, headers=UA), timeout=30) as response:
-        parser.feed(response.read().decode("utf-8"))
-    parser.close()
-    if not parser.items:
-        raise ValueError("No sale notices in official listing")
-    return list(parser.items.values())
+    for attempt in range(3):
+        try:
+            parser = ListingParser()
+            with urllib.request.urlopen(urllib.request.Request(LISTING, headers=UA), timeout=30) as response:
+                parser.feed(response.read().decode("utf-8"))
+            parser.close()
+            if not parser.items:
+                raise ValueError("No sale notices in official listing")
+            return list(parser.items.values())
+        except urllib.error.HTTPError as error:
+            error.close()
+            if error.code not in (408, 429, 500, 502, 503, 504) or attempt == 2:
+                raise
+            message = f"HTTP {error.code}"
+        except (OSError, HTTPException) as error:
+            if attempt == 2:
+                raise
+            message = type(error).__name__
+        print(f"Listing attempt {attempt + 1} failed: {message}")
+        time.sleep(2 ** (attempt + 1))
 
 
 def parse_feed(data):
@@ -114,6 +127,8 @@ def fetch_page(page):
             with urllib.request.urlopen(urllib.request.Request(url, headers=UA), timeout=30) as response:
                 mime = response.headers.get_content_type()
                 data = response.read()
+            if mime == "text/html" and re.match(br"\s*(?:<!doctype html|<html\b)", data, re.I):
+                raise RuntimeError(f"{url}: received an HTML page instead of RSS")
             items = parse_feed(data)
             if page == 1 and not items:
                 raise ValueError("feed has 0 items")
@@ -128,8 +143,7 @@ def fetch_page(page):
         except (OSError, ET.ParseError, ValueError, LookupError, HTTPException) as error:
             message = f"{url}: {type(error).__name__}: {error}"
             if data:
-                preview = data[:2000].decode("utf-8", errors="replace")[:500]
-                print(f"Response ({mime}): {preview!r}")
+                print(f"Unexpected response type: {mime}")
         if attempt == 2:
             raise RuntimeError(message)
         print(f"Attempt {attempt + 1} failed: {message}")
